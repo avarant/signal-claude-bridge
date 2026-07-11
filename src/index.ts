@@ -465,13 +465,18 @@ async function handleCommand(sender: string, text: string): Promise<void> {
 // --- Envelope routing ---
 
 async function onEnvelope(envelope: SignalEnvelope): Promise<void> {
-  const sender = envelope.sourceNumber || envelope.source;
+  // Senders with phone-number-privacy enabled only expose their ACI UUID, so
+  // the allowlist accepts numbers and UUIDs. Reply to whichever id matched.
+  const ids = [envelope.sourceNumber, envelope.sourceUuid, envelope.source].filter(
+    (s): s is string => Boolean(s)
+  );
   const dm = envelope.dataMessage;
-  if (!sender || !dm) return;
+  if (ids.length === 0 || !dm) return;
 
-  if (!isAllowed(sender)) {
+  const sender = ids.find((id) => isAllowed(id));
+  if (!sender) {
     // Don't reply — no need to advertise the bridge to strangers
-    console.log(`[bot] ignoring message from unauthorized number ${sender}`);
+    console.log(`[bot] ignoring message from unauthorized sender ${ids.join(" / ")}`);
     return;
   }
 
