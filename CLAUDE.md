@@ -1,0 +1,88 @@
+# Signal Claude Bridge
+
+Signal bot that bridges messages to a persistent Claude Code subprocess. Ported from `~/telegram-claude-bridge`; the Claude-side plumbing is identical, the messenger side is signal-cli instead of the Telegram Bot API.
+
+## Quick Start
+
+```bash
+# one-time: register the dedicated account (see README "Registration")
+npm install
+npm start
+```
+
+## Architecture
+
+```
+Signal servers ⇄ signal-cli daemon (child process, owns the account + E2E crypto)
+                    ⇅  JSON-RPC over UNIX socket (signal-client.ts)
+                 Bridge (index.ts)
+                    ⇅
+                 Claude subprocess (claude-process.ts)
+                    spawned with: claude -p --input-format stream-json --output-format stream-json --verbose --settings claude-settings.json
+                    ⇅
+                 PreToolUse hooks → permission-hook.sh → HTTP POST to IPC server (port 19276)
+                    ⇅
+                 Permission Handler (permission-handler.ts) → Signal message; user reacts to decide
+```
+
+### Source Files
+
+- `src/index.ts` — Main entry: envelope routing, commands, attachments, typing indicator, chunked styled delivery
+- `src/signal-client.ts` — Spawns `signal-cli daemon --socket`, JSON-RPC client, attachment path resolution
+- `src/claude-process.ts` — Claude Code subprocess lifecycle, stream-json protocol (sets `SIGNAL_BRIDGE=1`)
+- `src/permission-handler.ts` — HTTP IPC server on localhost:19276, reaction→decision mapping, AskUserQuestion via numbered text replies
+- `src/permission-hook.sh` — Shell script called by Claude's PreToolUse hook, forwards to IPC server
+- `src/markdown.ts` — Markdown → Signal plain text + textStyle ranges (BOLD/ITALIC/MONOSPACE/STRIKETHROUGH)
+- `claude-settings.json` — Passed via `--settings`, configures the PreToolUse hook
+
+### Key Technical Details
+
+- **signal-cli**: native (GraalVM) build at `~/.local/bin/signal-cli` → `~/.local/opt/signal-cli`. Account data lives in `~/.local/share/signal-cli/`.
+- **Message identity**: `send` returns a `timestamp`; reactions reference it via `targetSentTimestamp`. That's how permission reactions are routed back to pending requests.
+- **Permissions via reactions**: 👍 allow · ✅ allow for session · ⭐ always allow · 👎/❌/🚫 deny. Skin-tone variants match by prefix.
+- **AskUserQuestion**: options are sent as a numbered list; the user replies with a number (or `1,3` for multiSelect) or free text. Answers are returned to Claude via the deny+systemMessage trick (same as the Telegram bridge).
+- **Text styling**: markdown is converted to plain text plus `textStyle` ranges (`start:length:STYLE`, UTF-16 offsets). Falls back to unstyled text if a styled send fails.
+- **Chunking**: messages are split at 1800 chars on line boundaries (Signal's body limit is 2000); style ranges are rebased per chunk.
+- **Typing indicator**: refreshed every 10s while Claude works (Signal's expires after ~15s).
+- **Unauthorized senders are ignored silently** (no reply) to avoid advertising the bridge.
+- **Env**: `SIGNAL_BRIDGE=1` is set in the Claude subprocess; all other `CLAUDE*` vars (except `CLAUDE_API_KEY`) are stripped to avoid nested-session errors.
+
+## Images / Voice / Documents
+
+- **Signal → Claude**: attachments are decrypted by signal-cli into `~/.local/share/signal-cli/attachments/`. The bridge copies them to `/tmp/signal_photo_*` (images, also passed as base64 blocks), `/tmp/signal_voice_*` (audio, passed as a path for the transcribe skill), `/tmp/signal_document_*_<name>` (everything else, passed as a path).
+- **Claude → Signal**: `src/send-image.sh /path "caption"` and `src/send-voice.sh /path` POST to the IPC server, which sends the file as a Signal attachment to the active chat.
+
+## Commands
+
+- `/new` — kill current Claude process, start fresh
+- `/resume [id]` — resume a session (no arg: numbered picker, reply with a number)
+- `/id` — show your number
+- `/help` — commands + reaction legend
+
+## Scheduled Messages / Cron Jobs
+
+Same as the Telegram bridge but on port 19276 and with `recipient` instead of `chatId`:
+
+```bash
+curl -s localhost:19276/send-message \
+  -H 'Content-Type: application/json' \
+  -d '{"text": "your prompt", "recipient": "+1..."}'   # recipient optional, defaults to first ALLOWED_NUMBERS
+```
+
+## Config (.env)
+
+- `SIGNAL_ACCOUNT` — the bridge's own Signal number (E.164, e.g. +12025551234)
+- `ALLOWED_NUMBERS` — comma-separated numbers allowed to talk to it
+- `PERMISSION_PORT` — IPC server port (default 19276; Telegram bridge uses 19275)
+- `SIGNAL_CLI_PATH`, `SIGNAL_SOCKET` — optional overrides
+
+## systemd Service
+
+- `systemctl --user status signal-claude-bridge`
+- `systemctl --user restart signal-claude-bridge`
+- `journalctl --user -u signal-claude-bridge -f`
+
+## Known Issues
+
+- Same headless-mode sensitive-file gate as the Telegram bridge: Claude Code auto-denies edits to `.zshrc`/`.env`-style files even after the hook allows them. Workaround: edit via Bash/Python.
+- signal-cli daemon dying takes the bridge down with it (exit → systemd restart). Registration/rate-limit errors show up in `journalctl`.
