@@ -579,6 +579,7 @@ async function main() {
   permissionHandler.setSendMessageHandler(async (recipient, text) => {
     const target = recipient || [...ALLOWED_NUMBERS][0];
     if (!target) throw new Error("No allowed number configured");
+    if (!ALLOWED_NUMBERS.has(target)) throw new Error("Recipient is not in ALLOWED_NUMBERS");
     return signal.send(target, text);
   });
 
@@ -586,6 +587,7 @@ async function main() {
   permissionHandler.setInjectMessageHandler(async (text, recipient?) => {
     const target = recipient || [...ALLOWED_NUMBERS][0];
     if (!target) throw new Error("No allowed number configured");
+    if (!ALLOWED_NUMBERS.has(target)) throw new Error("Recipient is not in ALLOWED_NUMBERS");
     console.log(`[bot] injected message for ${target}: ${text.slice(0, 80)}...`);
     handleClaudeInteraction(target, text);
   });

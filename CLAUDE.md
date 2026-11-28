@@ -64,7 +64,7 @@ Signal servers ⇄ signal-cli daemon (child process, owns the account + E2E cryp
 Same as the Telegram bridge but on port 19276 and with `recipient` instead of `chatId`:
 
 ```bash
-curl -s localhost:19276/send-message \
+curl -s localhost:19276/send-message -H @$HOME/.config/signal-claude-bridge/ipc-header \
   -H 'Content-Type: application/json' \
   -d '{"text": "your prompt", "recipient": "+1..."}'   # recipient optional, defaults to first ALLOWED_NUMBERS
 ```
@@ -86,3 +86,11 @@ curl -s localhost:19276/send-message \
 
 - Same headless-mode sensitive-file gate as the Telegram bridge: Claude Code auto-denies edits to `.zshrc`/`.env`-style files even after the hook allows them. Workaround: edit via Bash/Python.
 - signal-cli daemon dying takes the bridge down with it (exit → systemd restart). Registration/rate-limit errors show up in `journalctl`.
+
+## Security
+
+- **IPC auth**: every request to the localhost IPC server (port 19276) must send `X-Bridge-Token`. The token is created on first start in `~/.config/signal-claude-bridge/ipc-token`, next to a ready-made header file `ipc-header` (both 600, dir 700). Send it with `curl -H @~/.config/signal-claude-bridge/ipc-header` so the token never appears in argv / `ps`. Requests whose `Host` is not `127.0.0.1:19276` or `localhost:19276` are rejected (DNS rebinding), as are bodies over 4 MB. This blocks web pages (CSRF) and other local users from injecting prompts.
+- **Bridge-only permission rules**: "Always allow" rules live in `~/.config/signal-claude-bridge/permissions.json`, not in `~/.claude/settings.local.json`, so broad rules from interactive Claude use never silently apply to messages arriving by chat.
+- **No "Always" for code-exec tools**: `Bash`, `Write`, `Edit`, `MultiEdit`, `NotebookEdit` and `Agent` can be allowed once or for the session, never permanently. An "Always" on one of them is applied as "Session", and such entries in the permissions file are ignored.
+- **Fails closed**: the hook denies on a missing token, timeout or any IPC error. Hook payloads are not logged (tool input can hold secrets).
+- **Recipient allowlist**: `/send-message` and `/send-text` only deliver to allowlisted numbers.

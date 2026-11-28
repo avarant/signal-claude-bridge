@@ -67,6 +67,7 @@ export class ClaudeProcess extends EventEmitter {
           )
         ),
         SIGNAL_BRIDGE: "1",
+        SIGNAL_BRIDGE_PORT: process.env.PERMISSION_PORT || "19276",
       },
     });
 
