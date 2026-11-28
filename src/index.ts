@@ -577,7 +577,9 @@ async function main() {
   });
 
   permissionHandler.setSendMessageHandler(async (recipient, text) => {
-    return signal.send(recipient, text);
+    const target = recipient || [...ALLOWED_NUMBERS][0];
+    if (!target) throw new Error("No allowed number configured");
+    return signal.send(target, text);
   });
 
   // Inject message handler for cron jobs / external triggers

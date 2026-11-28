@@ -112,6 +112,8 @@ export class PermissionHandler {
         this.handleSendVoice(req, res);
       } else if (req.method === "POST" && req.url === "/send-message") {
         this.handleInjectMessage(req, res);
+      } else if (req.method === "POST" && req.url === "/send-text") {
+        this.handleSendText(req, res);
       } else {
         res.writeHead(404);
         res.end("Not found");
@@ -476,6 +478,33 @@ export class PermissionHandler {
         res.end(JSON.stringify({ ok: true }));
       } catch (err) {
         console.error("[permission] error sending voice:", err);
+        res.writeHead(500, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: (err as Error).message }));
+      }
+    });
+  }
+
+  private handleSendText(req: http.IncomingMessage, res: http.ServerResponse): void {
+    let body = "";
+    req.on("data", (chunk) => (body += chunk));
+    req.on("end", async () => {
+      try {
+        const { text, recipient } = JSON.parse(body);
+        if (!text) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "Missing 'text' field" }));
+          return;
+        }
+        if (!this.sendMsg) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "No send-message handler registered" }));
+          return;
+        }
+        await this.sendMsg(recipient || "", text);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+      } catch (err) {
+        console.error("[permission] error sending text:", err);
         res.writeHead(500, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ error: (err as Error).message }));
       }
