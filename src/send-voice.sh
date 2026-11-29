@@ -11,6 +11,7 @@ curl -s --max-time 30 \
   -X POST \
   -H "Content-Type: application/json" \
   -H @"${BRIDGE_IPC_HEADER_FILE:-$HOME/.config/signal-claude-bridge/ipc-header}" \
+  -H @<(printf 'X-Bridge-Session: %s\n' "${BRIDGE_SESSION_TOKEN:-}") \
   -d "$(python3 -c 'import json,sys; print(json.dumps({"path": sys.argv[1]}))' "$VOICE_PATH")" \
   "http://127.0.0.1:${PORT}/send-voice"
 echo

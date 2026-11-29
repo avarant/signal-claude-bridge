@@ -1,4 +1,5 @@
 import "dotenv/config";
+import { randomUUID } from "node:crypto";
 import { copyFile, readFile } from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
@@ -34,8 +35,6 @@ if (!SIGNAL_ACCOUNT) {
 
 // --- State ---
 const claudeProcesses = new Map<string, ClaudeProcess>();
-// Active recipient for permission prompts / outgoing media (set per message)
-let activeRecipient: string | null = null;
 // Per-sender message queue to prevent concurrent sends
 const chatLocks = new Map<string, Promise<void>>();
 // Track last session ID per sender for /resume
@@ -70,13 +69,19 @@ function getOrSpawnClaude(sender: string, resumeSessionId?: string): ClaudeProce
   cp = new ClaudeProcess();
   claudeProcesses.set(sender, cp);
 
+  // Each process gets its own token: its IPC requests route to this sender
+  // only, and its "session" grants die with it.
+  const sessionToken = randomUUID();
+  permissionHandler.registerSession(sessionToken, sender);
+
   cp.on("exit", () => {
+    permissionHandler.unregisterSession(sessionToken);
     const sid = cp!.getSessionId();
     if (sid) lastSessionIds.set(sender, sid);
     console.log(`[bot] Claude process for ${sender} exited (session: ${sid})`);
   });
 
-  cp.spawn(resumeSessionId);
+  cp.spawn(resumeSessionId, sessionToken);
   return cp;
 }
 
@@ -168,38 +173,43 @@ function streamClaude(claude: ClaudeProcess): AsyncIterable<string> {
   };
 }
 
+// Signal shows long bodies as "read more"; keep each prompt part well under that.
+const PROMPT_CHUNK = 1800;
+
+/** Render tool input for the prompt, in full (no truncation). */
+function formatToolInput(toolInput: unknown): string {
+  if (typeof toolInput !== "object" || toolInput === null) return String(toolInput);
+  return Object.entries(toolInput)
+    .map(([key, value]) => `${key}: ${typeof value === "string" ? value : JSON.stringify(value, null, 2)}`)
+    .join("\n");
+}
+
+/** Make bidi-override and zero-width characters visible so they cannot hide text. */
+function escapeInvisible(s: string): string {
+  return s.replace(/[\u200B-\u200F\u202A-\u202E\u2060-\u2069\uFEFF]/g, (c) => `<U+${c.charCodeAt(0).toString(16).toUpperCase().padStart(4, "0")}>`);
+}
+
 // --- Permission Handler ---
 const permissionHandler = new PermissionHandler(
   PERMISSION_PORT,
   async (request: PermissionRequest): Promise<number> => {
-    const recipient = activeRecipient;
-    if (!recipient) {
-      console.error("[bot] No active recipient for permission request", request.id);
-      return 0;
+    // Route to the sender whose Claude process asked (bound by session token).
+    const recipient = request.recipient;
+
+    // Show the COMPLETE input: an approval authorizes exactly what was shown.
+    const fullInput = escapeInvisible(formatToolInput(request.toolInput));
+    const header = `Permission Request\n\nTool: ${request.toolName}\n\n`;
+    const parts: string[] = [];
+    for (let i = 0; i < fullInput.length; i += PROMPT_CHUNK) parts.push(fullInput.slice(i, i + PROMPT_CHUNK));
+    if (parts.length === 0) parts.push("");
+    const n = parts.length;
+    // Earlier chunks are informational; only the final one (with the legend)
+    // is registered for reactions.
+    for (let i = 0; i < n - 1; i++) {
+      await signal.send(recipient, (i === 0 ? header : "") + parts[i] + `\n\n(part ${i + 1}/${n}, continued)`);
     }
-
-    let inputLines: string;
-    if (typeof request.toolInput === "object" && request.toolInput !== null) {
-      inputLines = Object.entries(request.toolInput)
-        .map(([key, value]) => {
-          let valStr: string;
-          if (typeof value === "string") {
-            valStr = value.length > 300 ? value.slice(0, 300) + "…" : value;
-          } else {
-            valStr = JSON.stringify(value);
-          }
-          return `${key}: ${valStr}`;
-        })
-        .join("\n");
-    } else {
-      inputLines = String(request.toolInput);
-    }
-
-    const truncatedInput =
-      inputLines.length > 1200 ? inputLines.slice(0, 1200) + "\n..." : inputLines;
-
-    const text = `Permission Request\n\nTool: ${request.toolName}\n\n${truncatedInput}\n\n${PERMISSION_LEGEND}`;
-    return signal.send(recipient, text);
+    const last = (n === 1 ? header : "") + parts[n - 1] + (n > 1 ? `\n\n(part ${n}/${n}; react to THIS message, it approves all ${n} parts)` : "");
+    return signal.send(recipient, `${last}\n\n${PERMISSION_LEGEND}`);
   }
 );
 
@@ -264,8 +274,6 @@ async function handleClaudeInteraction(
   images?: Array<{ base64: string; mediaType: string }>,
 ): Promise<void> {
   withChatLock(sender, async () => {
-    activeRecipient = sender;
-    permissionHandler.setActiveRecipient(sender);
     try {
       const claude = getOrSpawnClaude(sender);
       claude.sendMessage(text, images);
@@ -294,9 +302,6 @@ async function handleClaudeInteraction(
     } catch (err) {
       console.error("[bot] Error in Claude interaction:", err);
       await signal.send(sender, "Error processing message.").catch(() => {});
-    } finally {
-      activeRecipient = null;
-      permissionHandler.setActiveRecipient(null);
     }
   });
 }
@@ -483,7 +488,8 @@ async function onEnvelope(envelope: SignalEnvelope): Promise<void> {
   // Reactions → permission decisions
   if (dm.reaction) {
     const { emoji, targetSentTimestamp, isRemove } = dm.reaction;
-    const decision = permissionHandler.resolveByReaction(targetSentTimestamp, emoji, isRemove);
+    // Only the sender the prompt was sent to can resolve it.
+    const decision = permissionHandler.resolveByReaction(targetSentTimestamp, emoji, isRemove, sender);
     if (decision) {
       const labels: Record<PermissionDecision, string> = {
         allow: "Allowed",
@@ -558,22 +564,17 @@ async function onEnvelope(envelope: SignalEnvelope): Promise<void> {
 async function main() {
   await permissionHandler.start();
 
-  permissionHandler.setSendImageHandler(async (imagePath, caption) => {
-    if (!activeRecipient) {
-      console.error("[bot] No active recipient for image send");
-      return;
-    }
-    await signal.send(activeRecipient, caption || "", { attachments: [imagePath] });
-    console.log("[bot] sent image to", activeRecipient, ":", imagePath);
+  // Image/voice go to the sender bound to the requesting Claude process.
+  permissionHandler.setSendImageHandler(async (recipient, imagePath, caption) => {
+    if (!ALLOWED_NUMBERS.has(recipient)) throw new Error("Session sender is not in ALLOWED_NUMBERS");
+    await signal.send(recipient, caption || "", { attachments: [imagePath] });
+    console.log("[bot] sent image to", recipient, ":", imagePath);
   });
 
-  permissionHandler.setSendVoiceHandler(async (voicePath) => {
-    if (!activeRecipient) {
-      console.error("[bot] No active recipient for voice send");
-      return;
-    }
-    await signal.send(activeRecipient, "", { attachments: [voicePath] });
-    console.log("[bot] sent voice to", activeRecipient, ":", voicePath);
+  permissionHandler.setSendVoiceHandler(async (recipient, voicePath) => {
+    if (!ALLOWED_NUMBERS.has(recipient)) throw new Error("Session sender is not in ALLOWED_NUMBERS");
+    await signal.send(recipient, "", { attachments: [voicePath] });
+    console.log("[bot] sent voice to", recipient, ":", voicePath);
   });
 
   permissionHandler.setSendMessageHandler(async (recipient, text) => {

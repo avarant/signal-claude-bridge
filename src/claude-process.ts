@@ -24,7 +24,7 @@ export class ClaudeProcess extends EventEmitter {
     return this.sessionId;
   }
 
-  spawn(resumeSessionId?: string): void {
+  spawn(resumeSessionId?: string, sessionToken?: string): void {
     if (this.proc) this.kill();
 
     const repoRoot = path.resolve(
@@ -68,6 +68,8 @@ export class ClaudeProcess extends EventEmitter {
         ),
         SIGNAL_BRIDGE: "1",
         SIGNAL_BRIDGE_PORT: process.env.PERMISSION_PORT || "19276",
+        // Binds this process's IPC requests (hook, send-image/voice) to its sender.
+        BRIDGE_SESSION_TOKEN: sessionToken ?? "",
       },
     });
 

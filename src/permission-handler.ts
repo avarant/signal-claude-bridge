@@ -15,7 +15,14 @@ export interface PermissionRequest {
   toolName: string;
   toolInput: unknown;
   rawBody: string;
+  /** Sender whose Claude process made the request (from its session token). */
+  recipient: string;
+  /** Session token of that Claude process; session grants are scoped to it. */
+  sessionToken: string;
 }
+
+/** Header carrying the per-Claude-process session token (see registerSession). */
+export const SESSION_HEADER = "x-bridge-session";
 
 export type PermissionDecision = "allow" | "allowSession" | "alwaysAllow" | "deny";
 
@@ -31,9 +38,9 @@ interface PendingPermission {
  */
 type SendPermissionPrompt = (request: PermissionRequest) => Promise<number>;
 
-export type SendImageHandler = (imagePath: string, caption?: string) => Promise<void>;
+export type SendImageHandler = (recipient: string, imagePath: string, caption?: string) => Promise<void>;
 
-export type SendVoiceHandler = (voicePath: string) => Promise<void>;
+export type SendVoiceHandler = (recipient: string, voicePath: string) => Promise<void>;
 
 export type InjectMessageHandler = (text: string, recipient?: string) => Promise<void>;
 
@@ -95,13 +102,18 @@ export class PermissionHandler {
   private sendMsg: SendMessageHandler | null = null;
   private port: number;
   private timeoutMs = 120_000;
-  private sessionRules = new Set<string>();
+  // "Session" grants, scoped to the Claude process (session token) that was
+  // approved; dropped when that process exits. Persistent "Always" rules are
+  // kept separately.
+  private sessionRules = new Map<string, Set<string>>();
+  private alwaysRules = new Set<string>();
   private ipcToken: string;
+  // Per-Claude-process session token -> the sender that process belongs to.
+  // Requests are routed by this binding, never by "whoever is active".
+  private sessions = new Map<string, string>();
 
   // AskUserQuestion state, keyed by recipient number
   private askSessions = new Map<string, AskSession>();
-
-  private activeRecipient: string | null = null;
 
   constructor(port: number, sendPrompt: SendPermissionPrompt) {
     this.port = port;
@@ -158,8 +170,22 @@ export class PermissionHandler {
     this.sendMsg = handler;
   }
 
-  setActiveRecipient(recipient: string | null): void {
-    this.activeRecipient = recipient;
+  /** Bind a Claude process's session token to its sender. */
+  registerSession(token: string, recipient: string): void {
+    this.sessions.set(token, recipient);
+  }
+
+  /** Forget a Claude process: its routing binding and its session grants. */
+  unregisterSession(token: string): void {
+    this.sessions.delete(token);
+    this.sessionRules.delete(token);
+  }
+
+  private bindingForRequest(req: http.IncomingMessage): { token: string; recipient: string } | undefined {
+    const token = req.headers[SESSION_HEADER];
+    if (typeof token !== "string") return undefined;
+    const recipient = this.sessions.get(token);
+    return recipient ? { token, recipient } : undefined;
   }
 
   // Tools that should always prompt the user regardless of rules
@@ -167,15 +193,15 @@ export class PermissionHandler {
   private static ALWAYS_PROMPT = new Set(["ExitPlanMode"]);
 
   private loadAlwaysAllowRules(): void {
-    for (const rule of loadAllowRules()) this.sessionRules.add(rule);
-    if (this.sessionRules.size > 0) {
-      console.log("[permission] loaded always-allow rules:", [...this.sessionRules]);
+    for (const rule of loadAllowRules()) this.alwaysRules.add(rule);
+    if (this.alwaysRules.size > 0) {
+      console.log("[permission] loaded always-allow rules:", [...this.alwaysRules]);
     }
   }
 
-  private isAutoAllowed(toolName: string): boolean {
+  private isAutoAllowed(toolName: string, sessionToken: string): boolean {
     if (PermissionHandler.ALWAYS_PROMPT.has(toolName)) return false;
-    return this.sessionRules.has(toolName);
+    return this.alwaysRules.has(toolName) || (this.sessionRules.get(sessionToken)?.has(toolName) ?? false);
   }
 
   private addAlwaysAllow(toolName: string): void {
@@ -189,6 +215,7 @@ export class PermissionHandler {
 
   clearSessionRules(): void {
     this.sessionRules.clear();
+    this.alwaysRules.clear();
     this.loadAlwaysAllowRules();
     console.log("[permission] session rules cleared (always-allow rules reloaded)");
   }
@@ -197,10 +224,25 @@ export class PermissionHandler {
     req: http.IncomingMessage,
     res: http.ServerResponse
   ): void {
+    const binding = this.bindingForRequest(req);
     let body = "";
     req.on("data", (chunk) => (body += chunk));
     req.on("end", async () => {
       try {
+        // Fail closed: a request we cannot attribute to a bridge-spawned Claude
+        // process gets no prompt, no auto-allow, and no routing guess.
+        if (!binding) {
+          console.log("[permission] denied unbound request (no valid session token)");
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({
+            hookSpecificOutput: {
+              hookEventName: "PreToolUse",
+              permissionDecision: "deny",
+              permissionDecisionReason: "Request is not bound to a bridge Claude session",
+            },
+          }));
+          return;
+        }
         const parsed = JSON.parse(body);
         const id = uuidv4();
 
@@ -216,7 +258,7 @@ export class PermissionHandler {
           parsed.input ||
           {};
 
-        if (this.isAutoAllowed(toolName)) {
+        if (this.isAutoAllowed(toolName, binding.token)) {
           console.log("[permission] auto-allowed by session rule:", toolName);
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end(JSON.stringify({
@@ -229,7 +271,10 @@ export class PermissionHandler {
           return;
         }
 
-        const request: PermissionRequest = { id, toolName, toolInput, rawBody: body };
+        const request: PermissionRequest = {
+          id, toolName, toolInput, rawBody: body,
+          recipient: binding.recipient, sessionToken: binding.token,
+        };
         console.log("[permission] new request id:", id, "tool:", toolName);
 
         const decisionPromise = new Promise<{ allow: boolean; updatedInput?: Record<string, unknown>; systemMessage?: string }>(
@@ -293,13 +338,13 @@ export class PermissionHandler {
    * Resolve a permission from a Signal reaction. Returns the decision applied,
    * or null if the reaction didn't target a pending prompt / isn't mapped.
    */
-  resolveByReaction(targetSentTimestamp: number, emoji: string, isRemove?: boolean): PermissionDecision | null {
+  resolveByReaction(targetSentTimestamp: number, emoji: string, isRemove: boolean | undefined, reactor: string): PermissionDecision | null {
     if (isRemove) return null;
     const requestId = this.promptTimestamps.get(targetSentTimestamp);
     if (!requestId) return null;
     const decision = decisionForEmoji(emoji);
     if (!decision) return null;
-    const applied = this.resolvePermission(requestId, decision);
+    const applied = this.resolvePermission(requestId, decision, reactor);
     if (!applied) return null;
     this.promptTimestamps.delete(targetSentTimestamp);
     return applied;
@@ -320,14 +365,14 @@ export class PermissionHandler {
       if (timestamp) this.promptTimestamps.set(timestamp, requestId);
     };
 
-    if (!questions || questions.length === 0 || !this.sendMsg || !this.activeRecipient) {
+    if (!questions || questions.length === 0 || !this.sendMsg) {
       await fallback();
       return;
     }
 
     const session: AskSession = {
       requestId,
-      recipient: this.activeRecipient,
+      recipient: request.recipient,
       questions,
       currentIndex: 0,
       answers: {},
@@ -430,6 +475,7 @@ export class PermissionHandler {
   // --- IPC endpoints ---
 
   private handleSendImage(req: http.IncomingMessage, res: http.ServerResponse): void {
+    const binding = this.bindingForRequest(req);
     let body = "";
     req.on("data", (chunk) => (body += chunk));
     req.on("end", async () => {
@@ -445,7 +491,12 @@ export class PermissionHandler {
           res.end(JSON.stringify({ error: "No image handler registered" }));
           return;
         }
-        await this.sendImage(imagePath, caption);
+        if (!binding) {
+          res.writeHead(403, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "Not bound to a bridge Claude session; nothing was sent" }));
+          return;
+        }
+        await this.sendImage(binding.recipient, imagePath, caption);
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ ok: true }));
       } catch (err) {
@@ -457,6 +508,7 @@ export class PermissionHandler {
   }
 
   private handleSendVoice(req: http.IncomingMessage, res: http.ServerResponse): void {
+    const binding = this.bindingForRequest(req);
     let body = "";
     req.on("data", (chunk) => (body += chunk));
     req.on("end", async () => {
@@ -472,7 +524,12 @@ export class PermissionHandler {
           res.end(JSON.stringify({ error: "No voice handler registered" }));
           return;
         }
-        await this.sendVoice(voicePath);
+        if (!binding) {
+          res.writeHead(403, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "Not bound to a bridge Claude session; nothing was sent" }));
+          return;
+        }
+        await this.sendVoice(binding.recipient, voicePath);
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ ok: true }));
       } catch (err) {
@@ -542,9 +599,14 @@ export class PermissionHandler {
    * on a NEVER_ALWAYS tool is downgraded to "Session"), or null if the request
    * was unknown or already handled.
    */
-  resolvePermission(id: string, requested: PermissionDecision): PermissionDecision | null {
+  resolvePermission(id: string, requested: PermissionDecision, fromSender?: string): PermissionDecision | null {
     const pending = this.pending.get(id);
     if (!pending) return null;
+    // Only the sender the prompt was sent to may answer it.
+    if (fromSender !== undefined && fromSender !== pending.request.recipient) {
+      console.log(`[permission] ignoring decision for ${id} from ${fromSender} (prompt belongs to ${pending.request.recipient})`);
+      return null;
+    }
     clearTimeout(pending.timer);
     this.pending.delete(id);
 
@@ -553,11 +615,13 @@ export class PermissionHandler {
       requested === "alwaysAllow" && NEVER_ALWAYS.has(toolName) ? "allowSession" : requested;
 
     if (decision === "allowSession") {
-      this.sessionRules.add(toolName);
-      console.log("[permission] added session rule for:", toolName);
+      const token = pending.request.sessionToken;
+      if (!this.sessionRules.has(token)) this.sessionRules.set(token, new Set());
+      this.sessionRules.get(token)!.add(toolName);
+      console.log("[permission] added session rule for:", toolName, "(this Claude process only)");
       pending.resolve({ allow: true });
     } else if (decision === "alwaysAllow") {
-      this.sessionRules.add(toolName);
+      this.alwaysRules.add(toolName);
       this.addAlwaysAllow(toolName);
       pending.resolve({ allow: true });
     } else {

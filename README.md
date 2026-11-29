@@ -10,6 +10,7 @@ Signal has no bot API, so the bridge runs [signal-cli](https://github.com/AsamK/
 - **Interactive permissions via reactions** — react to the permission prompt:
   - 👍 Allow once · ✅ Allow for session · ⭐ Always allow · 👎 Deny
   - ⭐ is applied as ✅ for Bash/Write/Edit/Agent; rules live in `~/.config/signal-claude-bridge/permissions.json`
+  - ✅ ("session") covers only the Claude process that asked and ends when it exits
 - **AskUserQuestion support** — options arrive as a numbered list; reply with a number or free text
 - **Image / voice / document support** in both directions
 - **Per-sender sessions** — each allowed number gets its own persistent Claude subprocess
