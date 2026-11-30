@@ -3,7 +3,7 @@ import { EventEmitter } from "events";
 import net from "net";
 import fs from "fs";
 import path from "path";
-import os from "os";
+import { sandboxEnabled, sandboxedCommand, signalCliDataDir } from "./sandbox";
 
 export interface SignalAttachment {
   contentType?: string;
@@ -39,6 +39,41 @@ export interface SignalEnvelope {
   syncMessage?: unknown;
   typingMessage?: unknown;
   receiptMessage?: unknown;
+}
+
+const MIME_BY_EXT: Record<string, string> = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".gif": "image/gif",
+  ".webp": "image/webp",
+  ".ogg": "audio/ogg",
+  ".oga": "audio/ogg",
+  ".opus": "audio/ogg",
+  ".mp3": "audio/mpeg",
+  ".m4a": "audio/mp4",
+  ".aac": "audio/aac",
+  ".wav": "audio/wav",
+  ".mp4": "video/mp4",
+  ".pdf": "application/pdf",
+  ".txt": "text/plain",
+};
+
+/** Largest file sent as an attachment (Signal's own limit is ~100 MB). */
+const MAX_ATTACHMENT_BYTES = 95 * 1024 * 1024;
+
+/**
+ * Read a local file into a data: URI for signal-cli. The sandboxed signal-cli
+ * cannot see the caller's files, so attachment bytes travel over the socket
+ * instead of as paths. The bridge (not signal-cli) does the file read.
+ */
+export function toDataUri(filePath: string): string {
+  const size = fs.statSync(filePath).size;
+  if (size > MAX_ATTACHMENT_BYTES) throw new Error(`Attachment too large: ${size} bytes`);
+  const mime = MIME_BY_EXT[path.extname(filePath).toLowerCase()] || "application/octet-stream";
+  // filename may not contain ';' or ',' in the data: URI parameter list
+  const name = path.basename(filePath).replace(/[;,\s]/g, "_");
+  return `data:${mime};filename=${name};base64,${fs.readFileSync(filePath).toString("base64")}`;
 }
 
 interface PendingRequest {
@@ -80,21 +115,22 @@ export class SignalClient extends EventEmitter {
       // Doesn't exist — fine
     }
 
-    this.daemon = spawn(
-      this.signalCliPath,
-      [
-        "-a",
-        this.account,
-        "daemon",
-        "--socket",
-        this.socketPath,
-        "--receive-mode",
-        "on-start",
-        "--no-receive-stdout",
-        "--send-read-receipts",
-      ],
-      { stdio: ["ignore", "pipe", "pipe"] }
-    );
+    const args = [
+      "-a",
+      this.account,
+      "daemon",
+      "--socket",
+      this.socketPath,
+      "--receive-mode",
+      "on-start",
+      "--no-receive-stdout",
+      "--send-read-receipts",
+    ];
+    const [cmd, argv] = sandboxEnabled()
+      ? sandboxedCommand(this.signalCliPath, args, this.socketPath)
+      : [this.signalCliPath, args];
+    console.log(`[signal] starting signal-cli ${sandboxEnabled() ? "in bwrap sandbox" : "UNSANDBOXED"}`);
+    this.daemon = spawn(cmd, argv, { stdio: ["ignore", "pipe", "pipe"] });
 
     this.daemon.stdout!.on("data", (chunk: Buffer) => {
       const text = chunk.toString().trim();
@@ -217,7 +253,7 @@ export class SignalClient extends EventEmitter {
       recipient: [recipient],
       message,
     };
-    if (opts?.attachments?.length) params.attachments = opts.attachments;
+    if (opts?.attachments?.length) params.attachments = opts.attachments.map(toDataUri);
     if (opts?.textStyles?.length) params.textStyle = opts.textStyles;
 
     const result = (await this.request("send", params)) as { timestamp?: number };
@@ -243,7 +279,7 @@ export class SignalClient extends EventEmitter {
    */
   resolveAttachmentPath(att: SignalAttachment): string | null {
     if (!att.id) return null;
-    const dir = path.join(os.homedir(), ".local", "share", "signal-cli", "attachments");
+    const dir = path.join(signalCliDataDir(), "attachments");
     const direct = path.join(dir, att.id);
     if (fs.existsSync(direct)) return direct;
     // Some versions append an extension derived from the content type

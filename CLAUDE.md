@@ -28,7 +28,8 @@ Signal servers ⇄ signal-cli daemon (child process, owns the account + E2E cryp
 ### Source Files
 
 - `src/index.ts` — Main entry: envelope routing, commands, attachments, typing indicator, chunked styled delivery
-- `src/signal-client.ts` — Spawns `signal-cli daemon --socket`, JSON-RPC client, attachment path resolution
+- `src/signal-client.ts` — Spawns `signal-cli daemon --socket`, JSON-RPC client, attachment path resolution, outgoing attachments as `data:` URIs
+- `src/sandbox.ts` — bubblewrap command line that confines signal-cli
 - `src/claude-process.ts` — Claude Code subprocess lifecycle, stream-json protocol (sets `SIGNAL_BRIDGE=1`)
 - `src/permission-handler.ts` — HTTP IPC server on localhost:19276, reaction→decision mapping, AskUserQuestion via numbered text replies
 - `src/permission-hook.sh` — Shell script called by Claude's PreToolUse hook, forwards to IPC server
@@ -50,7 +51,7 @@ Signal servers ⇄ signal-cli daemon (child process, owns the account + E2E cryp
 ## Images / Voice / Documents
 
 - **Signal → Claude**: attachments are decrypted by signal-cli into `~/.local/share/signal-cli/attachments/`. The bridge copies them to `/tmp/signal_photo_*` (images, also passed as base64 blocks), `/tmp/signal_voice_*` (audio, passed as a path for the transcribe skill), `/tmp/signal_document_*_<name>` (everything else, passed as a path).
-- **Claude → Signal**: `src/send-image.sh /path "caption"` and `src/send-voice.sh /path` POST to the IPC server, which sends the file as a Signal attachment to the active chat.
+- **Claude → Signal**: `src/send-image.sh /path "caption"` and `src/send-voice.sh /path` POST to the IPC server. The bridge reads the file and hands it to signal-cli as a base64 `data:` URI (the sandboxed signal-cli cannot read paths outside its data dir).
 
 ## Commands
 
@@ -75,6 +76,7 @@ curl -s localhost:19276/send-message -H @$HOME/.config/signal-claude-bridge/ipc-
 - `ALLOWED_NUMBERS` — comma-separated numbers allowed to talk to it
 - `PERMISSION_PORT` — IPC server port (default 19276; Telegram bridge uses 19275)
 - `SIGNAL_CLI_PATH`, `SIGNAL_SOCKET` — optional overrides
+- `SIGNAL_CLI_SANDBOX` — `0` runs signal-cli without the bwrap sandbox (default: sandboxed)
 
 ## systemd Service
 
@@ -97,3 +99,4 @@ curl -s localhost:19276/send-message -H @$HOME/.config/signal-claude-bridge/ipc-
 - **Per-process session binding**: each spawned Claude process gets a random `BRIDGE_SESSION_TOKEN` (env), mapped to its sender. The hook and `send-image.sh`/`send-voice.sh` send it as `X-Bridge-Session` (via a bash process-substitution header, so it is not in argv). `/permission`, `/send-image` and `/send-voice` route by that binding, never by "whoever is active", and a reaction only counts from the sender the prompt was sent to. Requests without a valid token are denied (`/permission`) or refused with an error (`/send-*`).
 - **Session grants are per Claude process**: ✅ (and ⭐ downgraded on Bash/Write/Edit/…) allows that tool only for the Claude process that asked, and the grant is dropped when that process exits or respawns. Other senders' processes are not covered. Persistent ⭐ rules (`permissions.json`) still apply everywhere.
 - **Full input on every prompt**: the permission prompt shows the complete tool input (no truncation), split into numbered parts if long. Only the final part (the one with the reaction legend) accepts reactions, and it approves all parts. Bidi-override and zero-width characters are shown as `<U+XXXX>`.
+- **signal-cli is sandboxed** (`src/sandbox.ts`): it runs under bubblewrap with no access to `$HOME` except its own data dir `~/.local/share/signal-cli` and the socket dir. It sees read-only `/usr` and the `/etc` files needed for DNS/TLS, a private `/tmp`, a clean environment and the network, with all capabilities dropped. A compromised signal-cli build can misuse the bot's Signal account but cannot read SSH keys, cloud credentials, `.env` or the IPC token. Startup fails if `bwrap` is missing (no silent fallback). Because of the sandbox, any path passed to signal-cli itself (e.g. `updateProfile --avatar`) must live under its data dir.
